@@ -32,6 +32,25 @@ def _unwrap_text(payload: Any) -> Optional[str]:
     return None
 
 
+def _content_to_text(content: Any) -> str:
+    """Plain text of an LLM message content. Gemini returns a list of parts
+    ([{"type":"text","text":"...","extras":{"signature":...}}]); keep only the text so the
+    wrapper is never echoed back to the model in the conversation history."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str) \
+                    and item.get("type", "text") == "text":
+                parts.append(item["text"])
+        if parts:
+            return "\n".join(parts)
+    return json.dumps(content)
+
+
 def _extract_first_json_object(s: str) -> str:
     """
     Return the first top-level {...} JSON object from s using balanced-brace
@@ -70,7 +89,20 @@ def _extract_first_json_object(s: str) -> str:
     return ""
 
 
-def _parse_any_json_object(raw: str) -> Dict[str, Any]:
+def _parse_any_json_object(raw: str, _depth: int = 0) -> Dict[str, Any]:
+    d = _parse_any_json_object_once(raw)
+    # A model may echo a provider envelope ({"type":"text","text":"<json>"}) around its
+    # real answer; unwrap nested envelopes until we reach the actual action object.
+    while _depth < 3 and "action" not in d and isinstance(d.get("text"), str):
+        try:
+            d = _parse_any_json_object_once(d["text"])
+        except ValueError:
+            break
+        _depth += 1
+    return d
+
+
+def _parse_any_json_object_once(raw: str) -> Dict[str, Any]:
     raw = (raw or "").strip()
 
     def _first_dict(v):
@@ -245,7 +277,7 @@ Return ONLY this JSON (no markdown):
     try:
         llm = get_llm(model)
         resp = llm.invoke([HumanMessage(content=prompt)])
-        raw = resp.content if isinstance(resp.content, str) else json.dumps(resp.content)
+        raw = _content_to_text(resp.content)
         result = _parse_any_json_object(raw)
         if llm_calls is not None:
             llm_calls.append({
@@ -611,7 +643,7 @@ RULES:
 
         _elapsed = _time.time() - _t0
         cb(f"LLM call #{iteration + 1} completed in {_elapsed:.1f}s")
-        raw = resp.content if isinstance(resp.content, str) else json.dumps(resp.content)
+        raw = _content_to_text(resp.content)
 
         # Unwrap Gemini's [{"type":"text","text":"...","extras":{...}}] envelope for clean display.
         # extras contains provider-internal signing metadata — strip it before storing.
